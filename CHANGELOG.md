@@ -2,6 +2,26 @@
 
 All notable changes to Construkt are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [2.2.1] - Unreleased
+
+Patch release. No public API changes.
+
+### Fixed
+
+- `waitUntilIdle()` (on `FeatureRuntime` and `FeatureObservableStore`, and therefore
+  `sendAndWaitUntilIdle(_:)`) could return while an effect was still running. This happened when
+  a `.restartable` effect or a pending `.debounce` timer was the only work left and a new
+  submission for the same key replaced it: the wait ended at the moment the old work was
+  cancelled, before the replacement started. It now returns only when no effect is running,
+  queued or debouncing, including replacements and effects started by other effects' feedback.
+- An effect kept its key while its own feedback (or the intent returned by `mapEffectError`) was
+  applied. A follow-up effect on the same key started from that feedback was therefore dropped
+  by `.dropIfRunning` (journal: `alreadyRunning`), and a `.restartable` follow-up cancelled the
+  effect that had just finished. A finished effect now releases its key before its feedback is
+  applied, so such follow-ups (for example authorize, then create) start normally. A second
+  submission made while the first effect is still running is dropped or restarts it as before.
+  `.queue` is unchanged: a same-key follow-up is queued behind the effects already waiting.
+
 ## [2.2.0] - Unreleased
 
 Additive release. Every existing public API keeps its signature; `FeatureRuntime` and

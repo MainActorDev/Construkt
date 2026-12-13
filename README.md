@@ -418,6 +418,10 @@ struct ExampleFeature: FeatureSpec {
 - `.restartable(key)`: cancel current and start the new request immediately.
 - `.debounce(key, delay)`: delay execution and coalesce bursts by key.
 
+An effect releases its key before its feedback is applied (except `.queue`), so feedback can start a follow-up effect on the same key without it being dropped or restarting the effect that just finished; `.queue` keeps the key until completion and runs same-key follow-ups after the effects already queued.
+
+`waitUntilIdle()` returns only once no effect is running, queued or debouncing, which includes an effect that replaced a cancelled `.restartable` effect or debounce timer and any effect started by another effect's feedback.
+
 Use stable, human-readable keys to make behavior obvious in code reviews and runtime logs.
 
 ### Stale Effects and Error Mapping
