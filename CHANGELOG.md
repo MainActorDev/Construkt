@@ -2,7 +2,7 @@
 
 All notable changes to Construkt are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [2.2.1] - Unreleased
+## [2.2.1] - 2026-12-13
 
 Patch release. No public API changes.
 
@@ -22,7 +22,7 @@ Patch release. No public API changes.
   submission made while the first effect is still running is dropped or restarts it as before.
   `.queue` is unchanged: a same-key follow-up is queued behind the effects already waiting.
 
-## [2.2.0] - Unreleased
+## [2.2.0] - 2026-12-13
 
 Additive release. Every existing public API keeps its signature; `FeatureRuntime` and
 `FeatureStore` behave as before.
