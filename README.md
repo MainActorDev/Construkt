@@ -536,10 +536,12 @@ await runtime.waitUntilIdle()
   Sleeps finish only on `advance(by:)` (deadline order); cancelled sleeps throw `CancellationError`.
 - `RuntimeClock.immediate`: sleeps return at once (after a cancellation check).
 
-### ConstruktSwiftUI (2.1, iOS 16+)
+### ConstruktSwiftUI (2.1, iOS 16+; synchronous since 2.2)
 
-`FeatureObservableStore<F>` is a `@MainActor` `ObservableObject` front for a `FeatureSpec`,
-built on the `FeatureRuntime` actor. It does not change `FeatureStore`.
+`FeatureObservableStore<F>` is a `@MainActor` `ObservableObject` front for a `FeatureSpec`.
+Since 2.2 it runs the feature loop itself on the main actor, with the same engine as
+`FeatureRuntime` (same policies, stale handling, error mapping and journal). It does not change
+`FeatureStore`.
 
 ```swift
 import ConstruktSwiftUI
@@ -559,14 +561,52 @@ struct CounterScreen: SwiftUI.View {
 }
 ```
 
-- `state` is `@Published`, updated on the main actor in commit order (equal consecutive states are skipped).
-- `send(_:)` is fire-and-forget; intents are reduced in call order.
-- `sendAndWait(_:)` waits for the reduction; `sendAndWaitUntilIdle(_:)` and `waitUntilIdle()` also wait for
-  all effects and their feedback, and for `state` to show the final runtime state.
-- `outputs` returns a new `AsyncStream` per access; each subscriber gets every later output, in order.
-- `shutdown()` cancels effects and finishes output streams. `runtime` exposes the underlying actor.
+- `send(_:)` reduces **synchronously**. When it returns, `state` holds the new state and the
+  reducer's outputs have been delivered. Effects are scheduled afterwards.
+- For every reduce, `state` is published first, then that reduce's outputs. An output handler
+  always sees the state of the reduce that produced the output. Equal consecutive states are
+  not re-published.
+- Effect feedback is applied on the main actor in completion order: feedback outputs first, then
+  feedback intents (each reduced as above). This is the same order as `FeatureRuntime`.
+- `onOutput { output in ... }` calls the handler synchronously in the same main-actor turn and
+  returns an `AnyCancellable`. `outputs` returns a new `AsyncStream` per access; each subscriber
+  gets every later output, in order, but in a later turn.
+- A `send(_:)` made from inside a store callback (an `onOutput` handler or a `$state` sink) is
+  reduced at once, but published after the delivery in progress, before the outermost `send`
+  returns. This keeps state and outputs in reduce order.
+- `sendAndWait(_:)` is the same as `send(_:)` (kept for source compatibility).
+  `sendAndWaitUntilIdle(_:)` and `waitUntilIdle()` also wait for all effects and their feedback.
+- `epoch` and `journalSnapshot()` expose the commit counter and the journal.
+- `shutdown()` cancels effects and finishes output streams. Deallocating the store also cancels
+  its effects.
 - Every member is main-actor isolated, so `await store.sendAndWaitUntilIdle(...)` compiles in Swift 6
   language mode from `@MainActor` code.
+
+```swift
+@MainActor
+final class CheckoutModel {
+    let store = FeatureObservableStore<CheckoutFeature>(dependencies: .live, effectExecutor: CheckoutFeature.execute)
+    private var outputSubscription: AnyCancellable?
+
+    init() {
+        outputSubscription = store.onOutput { [weak self] output in self?.route(output) }
+    }
+
+    func pay() {
+        store.send(.pay)
+        assert(store.state.isPaying) // already reduced
+    }
+}
+```
+
+#### Runtime internals (2.2)
+
+`FeatureRuntime` and `FeatureObservableStore` each own one `FeatureEngine` (internal,
+`package` access). The engine holds the state, epoch, journal and all policy bookkeeping and is
+only touched from its owner's isolation (the runtime actor, or the main actor). Effect tasks run
+the executor off that isolation and hop back to the owner to apply feedback. The engine does not
+call into its owner; it queues committed states and outputs in order, and the owner publishes
+them after each `send` and after each effect's feedback.
 
 Because ConstruktKit defines its own `View` protocol and `Text` type, qualify SwiftUI names (`SwiftUI.View`,
 `SwiftUI.Text`) in files that import both modules.
