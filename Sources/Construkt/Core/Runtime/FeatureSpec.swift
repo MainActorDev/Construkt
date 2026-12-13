@@ -231,8 +231,28 @@ public struct RuntimeConfiguration: Sendable {
     /// Whether newly attached state streams immediately receive current state.
     public var emitsInitialStateOnSubscription: Bool
 
+    /// Clock used for every runtime wait (for example `.debounce` delays).
+    ///
+    /// Defaults to `RuntimeClock.live`. Inject a manual clock in tests to make
+    /// time-based policies deterministic.
+    public var clock: RuntimeClock
+
     public init(journalCapacity: Int = 300, emitsInitialStateOnSubscription: Bool = true) {
+        self.init(
+            journalCapacity: journalCapacity,
+            emitsInitialStateOnSubscription: emitsInitialStateOnSubscription,
+            clock: .live
+        )
+    }
+
+    /// Creates a configuration with an explicit clock.
+    public init(
+        journalCapacity: Int = 300,
+        emitsInitialStateOnSubscription: Bool = true,
+        clock: RuntimeClock
+    ) {
         self.journalCapacity = max(1, journalCapacity)
         self.emitsInitialStateOnSubscription = emitsInitialStateOnSubscription
+        self.clock = clock
     }
 }

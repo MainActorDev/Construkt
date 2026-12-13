@@ -498,6 +498,79 @@ Recommended testing split:
 
 For flows that depend on settled async state, prefer `sendAndDrain` in tests.
 
+### Runtime Clock (2.1)
+
+Every runtime wait (today: `.debounce` delays) goes through `RuntimeConfiguration.clock`,
+a `RuntimeClock` (`sleep: @Sendable (TimeInterval) async throws -> Void`). The default is
+`RuntimeClock.live`, so existing code behaves exactly as before. Inject another clock to
+control time:
+
+```swift
+let configuration = RuntimeConfiguration(clock: myClock) // journalCapacity / emitsInitialStateOnSubscription keep their defaults
+```
+
+A custom clock must throw when its task is cancelled.
+
+### ConstruktTesting (2.1)
+
+Add the `ConstruktTesting` product to your **test** target for deterministic time:
+
+```swift
+import ConstruktTesting
+
+let manual = ManualRuntimeClock()
+let runtime = FeatureRuntime<SearchFeature>(
+    dependencies: deps,
+    configuration: RuntimeConfiguration(clock: manual.clock),
+    effectExecutor: SearchFeature.execute
+)
+
+await runtime.send(.query("a"))
+await runtime.send(.query("ab"))
+await manual.waitForSleepers(count: 1) // the debounce timer is armed
+manual.advance(by: 0.3)                 // nothing runs until time is advanced
+await runtime.waitUntilIdle()
+```
+
+- `ManualRuntimeClock`: `clock`, `now`, `pendingSleeperCount`, `advance(by:)`, `waitForSleepers(count:)`.
+  Sleeps finish only on `advance(by:)` (deadline order); cancelled sleeps throw `CancellationError`.
+- `RuntimeClock.immediate`: sleeps return at once (after a cancellation check).
+
+### ConstruktSwiftUI (2.1, iOS 16+)
+
+`FeatureObservableStore<F>` is a `@MainActor` `ObservableObject` front for a `FeatureSpec`,
+built on the `FeatureRuntime` actor. It does not change `FeatureStore`.
+
+```swift
+import ConstruktSwiftUI
+
+struct CounterScreen: SwiftUI.View {
+    @StateObject private var store = FeatureObservableStore<CounterFeature>(
+        dependencies: .live,
+        effectExecutor: CounterFeature.execute
+    )
+
+    var body: some SwiftUI.View {
+        SwiftUI.Button("Count \(store.state.count)") { store.send(.increment) }
+            .task {
+                for await output in store.outputs { handle(output) }
+            }
+    }
+}
+```
+
+- `state` is `@Published`, updated on the main actor in commit order (equal consecutive states are skipped).
+- `send(_:)` is fire-and-forget; intents are reduced in call order.
+- `sendAndWait(_:)` waits for the reduction; `sendAndWaitUntilIdle(_:)` and `waitUntilIdle()` also wait for
+  all effects and their feedback, and for `state` to show the final runtime state.
+- `outputs` returns a new `AsyncStream` per access; each subscriber gets every later output, in order.
+- `shutdown()` cancels effects and finishes output streams. `runtime` exposes the underlying actor.
+- Every member is main-actor isolated, so `await store.sendAndWaitUntilIdle(...)` compiles in Swift 6
+  language mode from `@MainActor` code.
+
+Because ConstruktKit defines its own `View` protocol and `Text` type, qualify SwiftUI names (`SwiftUI.View`,
+`SwiftUI.Text`) in files that import both modules.
+
 ### Feature Composition
 
 Construkt supports composing parent and child features using type-mapping methods on `ReduceResult` and `EffectFeedback`. The parent feature embeds the child's state, intents, and effects, then delegates to the child's reducer and effect executor.
