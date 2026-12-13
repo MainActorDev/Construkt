@@ -293,9 +293,11 @@ public actor FeatureRuntime<F: FeatureSpec> {
         originEpoch: UInt64
     ) async {
         let token = UUID()
+        let clock = configuration.clock
+        let normalizedDelay = max(0, delay)
         let task = Task { [weak self] in
             do {
-                try await Self.sleepForDebounce(delay)
+                try await clock.sleep(normalizedDelay)
             } catch {
                 await self?.completeTask(token)
                 return
@@ -477,20 +479,5 @@ public actor FeatureRuntime<F: FeatureSpec> {
         let waiters = idleWaiters
         idleWaiters.removeAll(keepingCapacity: false)
         waiters.forEach { $0.resume() }
-    }
-
-    private static func sleepForDebounce(_ delay: TimeInterval) async throws {
-        let normalizedDelay = max(0, delay)
-
-        if #available(iOS 16.0, *) {
-            let clock = ContinuousClock()
-            try await clock.sleep(for: .seconds(normalizedDelay))
-            return
-        }
-
-        let upperBound = TimeInterval(UInt64.max) / 1_000_000_000
-        let clampedDelay = min(normalizedDelay, upperBound)
-        let nanoseconds = UInt64(clampedDelay * 1_000_000_000)
-        try await Task.sleep(nanoseconds: nanoseconds)
     }
 }
