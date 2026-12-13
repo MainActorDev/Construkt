@@ -175,6 +175,13 @@ package final class FeatureEngine<F: FeatureSpec> {
         idleWaiters.append(continuation)
     }
 
+    /// Resumes idle waiters when the engine is idle or shut down.
+    ///
+    /// Only call this where engine bookkeeping is consistent: at the end of `send` (after every
+    /// effect it scheduled is registered), at the end of `completeTask` (after a queue lane
+    /// started its next effect), and from the owner after shutdown. Never call it between
+    /// removing a task and registering its replacement (restartable, debounce): a waiter
+    /// resumed there would return while the replacement runs.
     package func resumeIdleWaitersIfNeeded() {
         guard isShutDown || isIdle else {
             return
@@ -380,6 +387,7 @@ package final class FeatureEngine<F: FeatureSpec> {
             }
 
             let host = Host(isolation: owner, deliver: deliver)
+            releaseKeyBeforeFeedback(running)
             recordOutputs(feedback.outputs)
             for intent in feedback.intents {
                 send(intent, host: host)
@@ -390,6 +398,7 @@ package final class FeatureEngine<F: FeatureSpec> {
             journal.append(.effectCancelled(effect))
         } catch {
             journal.append(.effectFailed(effect, message: String(describing: error)))
+            releaseKeyBeforeFeedback(running)
 
             if let mappedIntent = F.mapEffectError(error, effect: effect) {
                 send(mappedIntent, host: Host(isolation: owner, deliver: deliver))
@@ -417,6 +426,28 @@ package final class FeatureEngine<F: FeatureSpec> {
         return nil
     }
 
+    /// A finished effect no longer occupies its key while its feedback (or mapped error intent)
+    /// is applied, so a follow-up effect on the same key that the feedback schedules launches
+    /// normally: `.dropIfRunning` does not drop it and `.restartable` does not cancel the
+    /// finishing effect. The task stays registered in `taskKindsByToken` until `completeTask`,
+    /// so idle tracking still covers the feedback.
+    ///
+    /// `.queue` keeps its key until `completeTask`: a same-key follow-up is appended to the lane
+    /// and starts after the effects already queued, in order.
+    private func releaseKeyBeforeFeedback(_ running: RunningEffect) {
+        if case .queue(_) = running.policy {
+            return
+        }
+
+        guard let key = running.policy.key, runningEffectTokenByKey[key] == running.token else {
+            return
+        }
+
+        runningEffectTokenByKey[key] = nil
+    }
+
+    /// Cancels a task and forgets its bookkeeping. Does not resume idle waiters: callers run
+    /// inside `send`, which registers the replacement task first and resumes waiters at its end.
     private func cancelManagedTask(_ token: UUID) {
         tasks.cancel(token)
 
@@ -434,7 +465,6 @@ package final class FeatureEngine<F: FeatureSpec> {
         }
 
         taskKindsByToken[token] = nil
-        resumeIdleWaitersIfNeeded()
     }
 
     private func completeTask(_ token: UUID, host: Host) {

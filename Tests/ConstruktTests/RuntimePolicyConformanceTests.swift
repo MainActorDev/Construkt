@@ -5,6 +5,27 @@ import ConstruktKit
 import ConstruktSwiftUI
 import ConstruktTesting
 
+/// Policies of a follow-up effect scheduled from another effect's feedback.
+enum FollowUpPolicy: String, CaseIterable, Sendable, CustomTestStringConvertible {
+    case concurrent
+    case latest
+    case queue
+    case dropIfRunning
+    case restartable
+
+    var testDescription: String { rawValue }
+
+    fileprivate func effect(_ value: String) -> PolicyFeature.Effect {
+        switch self {
+        case .concurrent: return .concurrent(value)
+        case .latest: return .latest(value)
+        case .queue: return .queued(value)
+        case .dropIfRunning: return .dropIfRunning(value)
+        case .restartable: return .restartable(value)
+        }
+    }
+}
+
 // MARK: - Shared policy suite (FeatureRuntime and FeatureObservableStore)
 
 /// The two owners of the shared feature engine.
@@ -293,6 +314,259 @@ struct RuntimePolicyConformanceTests {
 
         let cancelled = await eventually { await env.gates.cancelled() == ["longRunning:scoped"] }
         #expect(cancelled)
+    }
+
+    // MARK: Idle waiting across replacement and feedback (2.2.1)
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "waitUntilIdle does not return while a restartable effect is replaced",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func waitUntilIdleSpansRestartableReplacement(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+
+        await env.harness.send(.start(.restartable("first")))
+        await env.gates.waitUntilStarted("restartable:first")
+        let waiter = startIdleWaiter(env.harness)
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.harness.send(.start(.restartable("second")))
+        await env.gates.waitUntilStarted("restartable:second")
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.gates.open("restartable:first")
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.gates.open("restartable:second")
+        let returned = await eventually { waiter.isIdle }
+        #expect(returned)
+        #expect(await env.harness.state().log == ["restartable:second"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "waitUntilIdle does not return while a debounce timer is replaced",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func waitUntilIdleSpansDebounceReplacement(kind: PolicyRuntimeKind) async {
+        let manual = ManualRuntimeClock()
+        let env = makePolicyHarness(kind, clock: manual.clock)
+
+        await env.harness.send(.start(.debounced("a")))
+        await manual.waitForSleepers(count: 1)
+        let waiter = startIdleWaiter(env.harness)
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.harness.send(.start(.debounced("b")))
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await manual.waitForSleepers(count: 1)
+        manual.advance(by: 0.3)
+        await env.gates.waitUntilStarted("debounced:b")
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.gates.open("debounced:b")
+        let returned = await eventually { waiter.isIdle }
+        #expect(returned)
+        #expect(await env.gates.starts() == ["debounced:b"])
+        #expect(await env.harness.state().log == ["debounced:b"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "waitUntilIdle waits for an effect scheduled by another effect's feedback",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases, FollowUpPolicy.allCases
+    )
+    func waitUntilIdleSpansFeedbackFollowUp(kind: PolicyRuntimeKind, policy: FollowUpPolicy) async {
+        let env = makePolicyHarness(kind)
+        let followUp = policy.effect("B")
+
+        await env.harness.send(.start(.then(.concurrent("A"), next: followUp)))
+        await env.gates.waitUntilStarted("concurrent:A")
+        let waiter = startIdleWaiter(env.harness)
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.gates.open("concurrent:A")
+        await env.gates.waitUntilStarted(followUp.label)
+        await settle()
+        #expect(waiter.isIdle == false)
+        #expect(await env.harness.state().log == ["concurrent:A"])
+
+        await env.gates.open(followUp.label)
+        let returned = await eventually { waiter.isIdle }
+        #expect(returned)
+        #expect(await env.harness.state().log == ["concurrent:A", followUp.label])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "waitUntilIdle waits for a debounce armed by another effect's feedback",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func waitUntilIdleSpansFeedbackDebounce(kind: PolicyRuntimeKind) async {
+        let manual = ManualRuntimeClock()
+        let env = makePolicyHarness(kind, clock: manual.clock)
+
+        await env.harness.send(.start(.then(.concurrent("A"), next: .debounced("B"))))
+        await env.gates.waitUntilStarted("concurrent:A")
+        let waiter = startIdleWaiter(env.harness)
+        await env.gates.open("concurrent:A")
+        await manual.waitForSleepers(count: 1)
+        await settle()
+        #expect(waiter.isIdle == false)
+        #expect(await env.harness.state().log == ["concurrent:A"])
+
+        manual.advance(by: 0.3)
+        await env.gates.waitUntilStarted("debounced:B")
+        await settle()
+        #expect(waiter.isIdle == false)
+
+        await env.gates.open("debounced:B")
+        let returned = await eventually { waiter.isIdle }
+        #expect(returned)
+        #expect(await env.harness.state().log == ["concurrent:A", "debounced:B"])
+    }
+
+    // MARK: Key release before feedback (2.2.1)
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "dropIfRunning: a same-key effect scheduled by feedback runs; a concurrent submit is still dropped",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func dropIfRunningFeedbackFollowUpRuns(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+        await env.gates.open("dropIfRunning:second")
+        await env.gates.open("dropIfRunning:intruder")
+
+        await env.harness.send(.start(.then(.dropIfRunning("first"), next: .dropIfRunning("second"))))
+        await env.gates.waitUntilStarted("dropIfRunning:first")
+        await env.harness.send(.start(.dropIfRunning("intruder")))
+        #expect(await env.harness.journal().contains(where: dropped(.dropIfRunning("intruder"), .alreadyRunning)))
+
+        await env.gates.open("dropIfRunning:first")
+        let applied = await eventually {
+            await env.harness.state().log == ["dropIfRunning:first", "dropIfRunning:second"]
+        }
+        #expect(applied)
+        await env.harness.waitUntilIdle()
+
+        let journal = await env.harness.journal()
+        #expect(journal.contains(where: dropped(.dropIfRunning("second"), .alreadyRunning)) == false)
+        #expect(await env.gates.starts() == ["dropIfRunning:first", "dropIfRunning:second"])
+        #expect(await env.harness.state().log == ["dropIfRunning:first", "dropIfRunning:second"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "restartable: a same-key effect scheduled by feedback runs and the finishing effect completes",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func restartableFeedbackFollowUpRuns(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+        let first = PolicyFeature.Effect.then(.restartable("first"), next: .restartable("second"))
+        await env.gates.open("restartable:first")
+        await env.gates.open("restartable:second")
+
+        await env.harness.send(.start(first))
+        let applied = await eventually {
+            await env.harness.state().log == ["restartable:first", "restartable:second"]
+        }
+        #expect(applied)
+        await env.harness.waitUntilIdle()
+
+        let journal = await env.harness.journal()
+        #expect(journal.contains(where: completed(first)))
+        #expect(journal.contains(where: cancelled(first)) == false)
+        #expect(journal.contains(where: completed(.restartable("second"))))
+        #expect(await env.gates.starts() == ["restartable:first", "restartable:second"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "mapEffectError: a same-key dropIfRunning effect scheduled by the mapped intent runs",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func mapEffectErrorDropIfRunningFollowUpRuns(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+        let failing = PolicyFeature.Effect.failingThen(.dropIfRunning("first"), next: .dropIfRunning("second"))
+        await env.gates.open("dropIfRunning:first")
+        await env.gates.open("dropIfRunning:second")
+
+        await env.harness.send(.start(failing))
+        let applied = await eventually { await env.harness.state().log == ["dropIfRunning:second"] }
+        #expect(applied)
+        await env.harness.waitUntilIdle()
+
+        let journal = await env.harness.journal()
+        #expect(journal.contains(where: failed(failing)))
+        #expect(journal.contains(where: dropped(.dropIfRunning("second"), .alreadyRunning)) == false)
+        #expect(await env.gates.starts() == ["dropIfRunning:first", "dropIfRunning:second"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "mapEffectError: a same-key restartable effect scheduled by the mapped intent runs",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func mapEffectErrorRestartableFollowUpRuns(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+        let failing = PolicyFeature.Effect.failingThen(.restartable("first"), next: .restartable("second"))
+        await env.gates.open("restartable:first")
+        await env.gates.open("restartable:second")
+
+        await env.harness.send(.start(failing))
+        let applied = await eventually { await env.harness.state().log == ["restartable:second"] }
+        #expect(applied)
+        await env.harness.waitUntilIdle()
+
+        let journal = await env.harness.journal()
+        #expect(journal.contains(where: failed(failing)))
+        #expect(journal.contains(where: cancelled(failing)) == false)
+        #expect(journal.contains(where: completed(.restartable("second"))))
+        #expect(await env.gates.starts() == ["restartable:first", "restartable:second"])
+    }
+
+    @available(iOS 16.0, macOS 13.0, *)
+    @Test(
+        "queue: a same-key effect scheduled by feedback runs after the effects already queued",
+        .timeLimit(.minutes(1)),
+        arguments: PolicyRuntimeKind.allCases
+    )
+    func queueFeedbackFollowUpKeepsLaneOrder(kind: PolicyRuntimeKind) async {
+        let env = makePolicyHarness(kind)
+        await env.gates.open("queued:B")
+        await env.gates.open("queued:C")
+
+        await env.harness.send(.start(.then(.queued("A"), next: .queued("B"))))
+        await env.gates.waitUntilStarted("queued:A")
+        await env.harness.send(.start(.queued("C")))
+        await yieldMany()
+        #expect(await env.gates.starts() == ["queued:A"])
+
+        await env.gates.open("queued:A")
+        let applied = await eventually { await env.harness.state().log.count == 3 }
+        #expect(applied)
+        await env.harness.waitUntilIdle()
+
+        #expect(await env.gates.starts() == ["queued:A", "queued:C", "queued:B"])
+        #expect(await env.harness.state().log == ["queued:A", "queued:C", "queued:B"])
     }
 }
 
@@ -612,6 +886,62 @@ private final class IdleFlag {
     var isIdle = false
 }
 
+/// Starts a task that waits until idle, then sets the returned flag.
+@MainActor
+private func startIdleWaiter(_ harness: any PolicyHarness) -> IdleFlag {
+    let flag = IdleFlag()
+    Task { @MainActor in
+        await harness.waitUntilIdle()
+        flag.isIdle = true
+    }
+    return flag
+}
+
+/// Lets pending tasks (an idle waiter that was resumed, effect hops) run before a negative check.
+private func settle() async {
+    await yieldMany()
+    try? await Task.sleep(nanoseconds: 10_000_000)
+    await yieldMany()
+}
+
+private typealias PolicyJournalEntry = RuntimeJournalEntry<PolicyFeature.Intent, PolicyFeature.Effect>
+
+private func dropped(_ effect: PolicyFeature.Effect, _ reason: PolicyDropReason) -> (PolicyJournalEntry) -> Bool {
+    { entry in
+        if case .effectDropped(effect, reason) = entry.event {
+            return true
+        }
+        return false
+    }
+}
+
+private func completed(_ effect: PolicyFeature.Effect) -> (PolicyJournalEntry) -> Bool {
+    { entry in
+        if case .effectCompleted(effect, _) = entry.event {
+            return true
+        }
+        return false
+    }
+}
+
+private func cancelled(_ effect: PolicyFeature.Effect) -> (PolicyJournalEntry) -> Bool {
+    { entry in
+        if case .effectCancelled(effect) = entry.event {
+            return true
+        }
+        return false
+    }
+}
+
+private func failed(_ effect: PolicyFeature.Effect) -> (PolicyJournalEntry) -> Bool {
+    { entry in
+        if case .effectFailed(effect, _) = entry.event {
+            return true
+        }
+        return false
+    }
+}
+
 private func yieldMany(_ count: Int = 50) async {
     for _ in 0..<count {
         await Task.yield()
@@ -731,6 +1061,10 @@ private struct PolicyFeature: FeatureSpec {
         case staleAccept(String)
         case failing(String)
         case longRunning(String)
+        /// Runs `first`'s gate with `first`'s policy; feedback applies `first`, then starts `next`.
+        indirect case then(Effect, next: Effect)
+        /// Runs `first`'s gate with `first`'s policy, then fails; the error maps to starting `next`.
+        indirect case failingThen(Effect, next: Effect)
 
         var label: String {
             switch self {
@@ -744,6 +1078,7 @@ private struct PolicyFeature: FeatureSpec {
             case .staleAccept(let value): return "staleAccept:\(value)"
             case .failing(let value): return "failing:\(value)"
             case .longRunning(let value): return "longRunning:\(value)"
+            case .then(let first, _), .failingThen(let first, _): return first.label
             }
         }
     }
@@ -763,6 +1098,12 @@ private struct PolicyFeature: FeatureSpec {
     static let execute: FeatureEffectExecutor<PolicyFeature> = { effect, dependencies in
         switch effect {
         case .failing:
+            throw PolicyTestError.expected
+        case .then(let first, let next):
+            await dependencies.gates.pass(first.label)
+            return .init(intents: [.applied(first.label), .start(next)])
+        case .failingThen(let first, _):
+            await dependencies.gates.pass(first.label)
             throw PolicyTestError.expected
         case .longRunning:
             let gates = dependencies.gates
@@ -814,6 +1155,8 @@ private struct PolicyFeature: FeatureSpec {
             return .restartable("restart")
         case .debounced:
             return .debounce("debounce", 0.3)
+        case .then(let first, _), .failingThen(let first, _):
+            return policy(for: first)
         }
     }
 
@@ -827,9 +1170,13 @@ private struct PolicyFeature: FeatureSpec {
     }
 
     static func mapEffectError(_ error: any Error, effect: Effect) -> Intent? {
-        guard case .failing(let label) = effect else {
+        switch effect {
+        case .failing(let label):
+            return .failed(label)
+        case .failingThen(_, let next):
+            return .start(next)
+        default:
             return nil
         }
-        return .failed(label)
     }
 }
